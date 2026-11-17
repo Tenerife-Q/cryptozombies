@@ -113,6 +113,91 @@ uint256[] memory result = new uint256[](ownerZombieCount[_owner]);
 
 ---
 
+#### 补充：`storage`、`memory`、`calldata` 的本质区别
+
+这三个词叫 **data location（数据位置）**。它们主要用于 `string`、数组、结构体等引用类型，因为这些类型的长度不固定，编译器必须知道数据放在哪里。`uint256`、`address`、`bool` 等固定大小的值类型通常直接放在 EVM stack 上，不需要写数据位置。
+
+| 位置 | 数据来源和生命周期 | 能否修改 | 典型用途 |
+| --- | --- | --- | --- |
+| `storage` | 区块链的持久化状态，交易结束后仍存在 | 可以，修改会写入链上并消耗 Gas | 引用状态变量或状态数组中的元素 |
+| `memory` | 当前函数执行期间的临时内存，函数结束后销毁 | 可以，但不会自动写回 storage | 临时计算、组装返回值、复制后再修改 |
+| `calldata` | 外部调用携带的只读原始输入，调用结束后消失 | 不可以 | `external` 函数中只读的字符串、数组、结构体参数 |
+
+这里的“区块链硬盘、临时内存、原始输入”是帮助理解的比喻。它们不是 Mac 上的真实硬盘和内存，而是 EVM 规定的不同数据区域和生命周期。
+
+```solidity
+Zombie storage myZombie = zombies[_zombieId];
+```
+
+`storage` 变量是链上结构体的引用，不会复制整个结构体。读取 `myZombie.dna` 仍然要读取 storage；如果执行 `myZombie.name = "Hulk"`，则会直接修改链上状态并产生 storage 写入成本。因此 `storage` 不是“只读声明”，也不是完全零成本。
+
+```solidity
+Zombie memory copy = zombies[_zombieId];
+copy.name = "Hulk";
+```
+
+`memory` 会创建临时副本。修改 `copy` 不会修改链上原对象，函数结束后副本销毁。需要计算、拼接、排序或组装返回值时，通常使用 `memory`。
+
+```solidity
+function changeName(uint256 _id, string calldata _newName) external {
+    zombies[_id].name = _newName;
+}
+```
+
+`calldata` 是外部调用携带的只读输入区域，适合 `external` 函数中只读的引用类型参数。它避免了不必要的复制，但函数不能修改 `_newName`。如果确实需要修改，就复制到 `memory`：
+
+```solidity
+string memory editableName = _newName;
+```
+
+因此选择规则是：需要直接读写链上状态用 `storage`；需要新建并修改临时数据用 `memory`；外部输入只读且不需要复制用 `calldata`。先根据数据的所有权和生命周期选择，再考虑 Gas 优化。
+
+#### 4.1 为什么 memory 数组没有 `.push()`？
+
+动态数组的 `.push()` 是 **storage 动态数组** 的操作，用来扩展持久化数组：
+
+```solidity
+Zombie[] public zombies;
+zombies.push(Zombie(_name, _dna, 1, readyTime, 0, 0));
+```
+
+`zombies` 是状态变量，位于 storage；调用 `.push()` 会改变数组长度并写入链上状态，所以需要交易和 Gas。
+
+`memory` 数组要在创建时确定长度：
+
+```solidity
+uint256[] memory result = new uint256[](2);
+result[0] = 10;
+result[1] = 20;
+```
+
+它没有可扩展的持久化长度槽位，所以不能像 storage 动态数组一样使用 `.push()`。`calldata` 数组同样是只读输入，也不能 `.push()`。固定长度数组、memory 数组和 calldata 数组都不能通过 `.push()` 扩容；只有 storage 动态数组支持 `.push()` 和 `.pop()`。
+
+#### 4.2 为什么不用 `mapping(address => uint256[])`？
+
+`mapping` 可以类比 HashMap，但它只支持“通过 key 直接查 value”，不支持遍历所有 key，也不提供数组查询接口。我们现在已经使用：
+
+```solidity
+mapping(uint256 => address) public zombieToOwner;
+mapping(address => uint256) public ownerZombieCount;
+```
+
+它们分别解决“某个僵尸的主人是谁”和“某个地址拥有多少只僵尸”，都是适合 mapping 的单项查询。
+
+当然，也可以额外维护：
+
+```solidity
+mapping(address => uint256[]) public zombieIdsByOwner;
+```
+
+这样查询会更直接，但每次创建、转移或销毁僵尸时，都必须同步写入、删除或移动这个 storage 数组。storage 写入昂贵，而且转移时还要处理删除、顺序变化和索引一致性；任何业务入口漏更新，索引就会和 `zombieToOwner` 不一致。
+
+当前的做法是只维护必要的 owner mapping 和计数，在 `view` 函数里遍历全局 `zombies`，把结果临时放进 memory。这不是“前面没有使用数组 mapping”，而是根据需求做取舍：前面的 mapping 适合单项查找，所有者 ID 列表则选择查询时计算。
+
+这里的“本地节点”是提供 RPC 服务并保存链状态的节点，不是浏览器的 JavaScript 内存。前端通过 RPC 的 `eth_call` 调用 `view` 函数时，节点会在本地模拟 EVM 执行，不提交区块、不改变链上 storage，用户通常不需要支付交易 Gas。执行过程中使用的 EVM memory 也是临时数据，不会永久保存。
+
+但 `view` 不等于“计算没有成本”：如果它被另一个写状态函数内部调用，循环仍会消耗该交易的 Gas；当僵尸数量很大时，遍历全局数组也会变慢。因此这是用免费的查询计算换取昂贵 storage 写入的取舍，不是适用于所有大型系统。
+
 #### 5. 为什么这些函数都声明为 `external`？内部不需要调用吗？
 
 > **你的疑问**：为什么全是 `external`？面向外部调用，内部合约不需要吗？
