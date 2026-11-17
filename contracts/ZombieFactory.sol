@@ -17,11 +17,16 @@ contract ZombieFactory {
     // constant 表示“常量”，不可修改，能省很多手续费(Gas)
     uint256 public constant dnaDigits = 16;
     uint256 public constant dnaModulus = 10 ** dnaDigits; // 10 的 16 次方，用来做取模运算
+    uint32 public constant cooldownTime = 1 days; // Solidity 原生支持 1 days = 86400 秒
 
     // 6. 结构体 (Struct)：把多个属性打包成一个复合类型
     struct Zombie {
         string name;  // 僵尸的名字
         uint256 dna;  // 僵尸的16位基因特征码
+        uint32 level;
+        uint32 readytime;
+        uint16 winCount;
+        uint16 lossCount;
     }
 
     // 7. 动态数组：存放游戏中所有的僵尸
@@ -40,7 +45,7 @@ contract ZombieFactory {
     // memory 表示字符串参数是临时变量，函数执行完就丢弃，不需要永久存到链上（省 Gas）
     function _createZombie(string memory _name, uint256 _dna) internal {
         // 向 zombies 数组末尾添加一只新僵尸
-        zombies.push(Zombie(_name, _dna));
+        zombies.push(Zombie(_name, _dna, 1, uint32(block.timestamp + cooldownTime), 0, 0));
 
         // 刚刚 push 进去的僵尸在数组中的下标，就是这只僵尸的唯一 ID
         uint256 id = zombies.length - 1;
